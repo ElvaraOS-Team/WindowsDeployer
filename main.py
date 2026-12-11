@@ -108,7 +108,7 @@ def interactive_setup() -> tuple:
             break
         print("路径不能为空，请重新输入。")
 
-    info = WimRestorer(bcdsys, wim, "").get_wim_info()
+    info = WindowsDeployer(bcdsys, wim, "").get_wim_info()
     if not info:
         print(f"无法读取 WIM 镜像信息: {wim}")
         sys.exit(1)
@@ -160,35 +160,35 @@ def main():
         args = parser.parse_args()
         bcdsys, wim, install, index = args.bcdsys, args.wim, args.install, args.index
 
-    restorer = WimRestorer(bcdsys, wim, install)
+    deployer = WindowsDeployer(bcdsys, wim, install)
 
     # 1. 检查依赖
-    missing = restorer.check_env()
+    missing = deployer.check_env()
     if missing:
-        print("缺少以下依赖，请先安装: " + ", ".join(missing))
+        print("缺少以下命令行的依赖，请先安装: " + ", ".join(missing))
         sys.exit(1)
 
     # 2. 读取并显示 WIM 信息
-    info = restorer.get_wim_info()
+    info = deployer.get_wim_info()
     if not info:
         print(f"无法读取 WIM 镜像信息: {wim}")
         sys.exit(1)
     print(info)
 
     # 3. 选择镜像索引
-    if not restorer.change_index(index):
+    if not deployer.change_index(index):
         print(f"无效的镜像索引: {index}")
         sys.exit(1)
 
     # 4. 应用镜像到目标分区
     print(f"正在将索引 {index} 应用到 {install} ...")
-    if not restorer.apply_image():
+    if not deployer.apply_image():
         print("应用镜像失败。")
         sys.exit(1)
     print("镜像应用完成。")
 
     # 5. 挂载并创建 BCD 启动条目
-    if not restorer.create_bcd():
+    if not deployer.create_bcd():
         print("创建 BCD 启动条目失败。")
         sys.exit(1)
     print("全部完成：已创建 BCD 启动条目。")
