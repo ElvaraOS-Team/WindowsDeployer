@@ -1,10 +1,28 @@
 import argparse
+import re
 import shutil
 import subprocess
 import os
 import sys
 
+# 常量
 DEFAULT_BCDSYS = "bcd-sys"
+ESP_SIZE_MIB = 512
+
+def disk_of_partition(part:str) -> str:
+    # /dev/sda1 -> /dev/sda, /dev/nvme0n1p1 -> /dev/nvme0n1
+    name = re.sub(r"\d+$", "", part)
+    if name.endswith("p") and re.search(r"\d", name[:-1]):
+        name = name[:-1]
+    return name
+
+def partition_number(part:str) -> int:
+    m = re.search(r"(\d+)$", part)
+    return int(m.group(1)) if m else 0
+
+def partition_device(disk:str, num:int) -> str:
+    sep = "p" if re.search(r"\d$", disk) else ""
+    return f"{disk}{sep}{num}"
 
 
 def create_filesystem(disk_pos:str, disk_type ="ntfs"):
@@ -41,10 +59,11 @@ class WindowsDeployer:
         self.wim_path = wim_path
         self.install_path = install_path
         self.wim_selected_index = 1
+        self.esp_path = None
 
     def check_env(self) -> list:
         tool_list = [
-            "wimlib-imagex", "hivexsh", "hivexregedit", "setfattr", "fatattr", "efibootmgr"
+            "wimlib-imagex", "hivexsh", "hivexregedit", "setfattr", "fatattr", "efibootmgr", "parted", "mkfs.vfat"
         ]
         missing_list = []
 
@@ -76,6 +95,38 @@ class WindowsDeployer:
         try:
             create_filesystem(self.install_path, "ntfs")
             subprocess.run(["wimlib-imagex", "apply", self.wim_path, str(self.wim_selected_index), self.install_path], check=True)
+            return True
+        except Exception:
+            return False
+
+    def create_esp(self) -> bool:
+        """从目标分区末尾分出 ESP_SIZE_MIB 空间创建 ESP 并记录位置"""
+        try:
+            part = self.install_path
+            disk = disk_of_partition(part)
+            num = partition_number(part)
+            if num < 1:
+                return False
+            diskname = os.path.basename(disk)
+            partname = os.path.basename(part)
+            with open(f"/sys/block/{diskname}/{partname}/start") as f:
+                start_bytes = int(f.read().strip()) * 512
+            with open(f"/sys/block/{diskname}/{partname}/size") as f:
+                size_bytes = int(f.read().strip()) * 512
+            esp_bytes = ESP_SIZE_MIB * 1024 * 1024
+            if size_bytes < esp_bytes * 2:
+                return False
+            new_end = start_bytes + size_bytes - esp_bytes
+            # 缩小原分区（保留起始扇区，收缩结束扇区）
+            subprocess.run(["parted", "-s", disk, "unit", "B", "resizepart", str(num), f"{new_end}B"],
+                           check=True, input="Yes\n", text=True)
+            # 在释放出的空间创建 ESP 分区并设置 esp 标志
+            esp_num = num + 1
+            subprocess.run(["parted", "-s", disk, "mkpart", "ESP", "fat32", f"{new_end + 1}B", "100%"], check=True)
+            subprocess.run(["parted", "-s", disk, "set", str(esp_num), "esp", "on"], check=True)
+            self.esp_path = partition_device(disk, esp_num)
+            # 格式化 ESP 为 FAT32
+            subprocess.run(["mkfs.vfat", "-F32", self.esp_path], check=True)
             return True
         except Exception:
             return False
@@ -141,17 +192,37 @@ def interactive_setup() -> tuple:
             break
         print("设备路径不能为空或遇到错误，请重新输入。")
 
+    # ESP 处理方式
     print()
-    answer = input(f"即将把索引 {index} 应用到 {install}，此操作会格式化该分区，是否继续？[y/N]: ").strip().lower()
+    print("ESP 处理方式:")
+    print(f"  [回车/y] 从 {install} 末尾自动分出 {ESP_SIZE_MIB}MiB 创建 ESP（会缩小该分区）")
+    print( "  [n]      使用现有 ESP，不创建（手动输入 ESP 设备）")
+    esp_path = ""
+    while True:
+        esp_choice = input("请选择 [y]: ").strip().lower()
+        if esp_choice.lower() in ("", "y"):
+            break
+        if esp_choice.lower() == "n":
+            esp_path = input("现有 ESP 设备（例如 /dev/sda2）: ").strip()
+            if esp_path:
+                break
+            print("设备路径不能为空，请重新输入。")
+            continue
+        print("请重新输入选项。")
+
+    print()
+    esp_note = f"并从该分区分出 {ESP_SIZE_MIB}MiB 创建 ESP" if esp_path == "" else f"使用现有 ESP {esp_path}（不创建）"
+    answer = input(f"即将把索引 {index} 应用到 {install}，该分区将被格式化，{esp_note}，是否继续？[y/N]: ").strip().lower()
     if answer.lower() not in ("y", "yes"):
-        print("已取消。")
+        print("操作已被取消。")
         sys.exit(0)
 
-    return bcdsys, wim, install, index
+    return bcdsys, wim, install, index, esp_path
 
 def main():
     if len(sys.argv) == 1:
-        bcdsys, wim, install, index = interactive_setup()
+        bcdsys, wim, install, index, esp = interactive_setup()
+        esp = None if esp == "" else esp
     else:
         parser = argparse.ArgumentParser(
             description="使用 wimlib 应用 WIM 镜像，并通过 bcd-sys 创建 BCD 启动条目"
@@ -160,10 +231,13 @@ def main():
                             help="bcd-sys 脚本路径，默认使用 PATH 中的 bcd-sys")
         parser.add_argument("-i", "--index", type=int, default=1,
                             help="要应用的 WIM 镜像索引，默认 1")
+        parser.add_argument("--esp", default=None,
+                            help=f"使用现有 ESP 设备而不创建（例如 /dev/sda2）；"
+                                 f"默认自动从目标分区分出 {ESP_SIZE_MIB}MiB 创建 ESP")
         parser.add_argument("wim", help="WIM 镜像文件路径")
         parser.add_argument("install", help="目标安装分区设备，例如 /dev/sda3")
         args = parser.parse_args()
-        bcdsys, wim, install, index = args.bcdsys, args.wim, args.install, args.index
+        bcdsys, wim, install, index, esp = args.bcdsys, args.wim, args.install, args.index, args.esp
 
     deployer = WindowsDeployer(bcdsys, wim, install)
 
@@ -185,6 +259,16 @@ def main():
         print(f"无效的镜像索引: {index}")
         sys.exit(1)
 
+    if esp is None:
+        print(f"正在从 {install} 末尾分出 {ESP_SIZE_MIB}MiB 创建 ESP ...")
+        if not deployer.create_esp():
+            print("创建 ESP 失败。")
+            sys.exit(1)
+        print(f"ESP 已创建: {deployer.esp_path}")
+    else:
+        deployer.esp_path = esp
+        print(f"使用现有 ESP: {esp}")
+
     # 4. 应用镜像到目标分区
     print(f"正在将索引 {index} 应用到 {install} ...")
     if not deployer.apply_image():
@@ -196,7 +280,7 @@ def main():
     if not deployer.create_bcd():
         print("创建 BCD 启动条目失败。")
         sys.exit(1)
-    print("全部完成：已创建 BCD 启动条目。")
+    print(f"全部完成：已创建 BCD 启动条目。ESP 位置: {deployer.esp_path}")
 
 if __name__ == "__main__":
     main()
