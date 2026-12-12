@@ -2,9 +2,10 @@
 
 在 Linux 环境下快速完成 Windows 镜像部署与启动配置的 Python 工具。
 
-> 该项目使用 `wimlib-imagex` 将 WIM 镜像应用到目标分区，再调用 [bcd-sys](https://github.com/jpz4085/bcd-sys) 复制启动文件并创建 BCD 启动条目，功能类似于在 PE/WinPE 中手动执行 `imagex /apply` + `bcdboot`。
-
 *此项目将集中到 [EvilWorkspace](https://github.com/ElvaraOS-Team/EvilWorkspace) 中。*
+
+## 原理
+使用 `wimlib-imagex` 将 WIM 镜像应用到目标分区，再调用 [bcd-sys](https://github.com/jpz4085/bcd-sys) 复制启动文件并创建 BCD 启动条目，功能类似于在 PE/WinPE 中手动执行 `imagex /apply` + `bcdboot`。
 
 ## 目前支持的功能
 
@@ -26,7 +27,7 @@
 ```bash
 # 官方仓库
 sudo pacman -S wimlib hivex attr efibootmgr ntfs-3g libntfs-3g
-# 注：软件包貌似有问题，如果尝试mkfs.ntfs确实存在问题，可以尝试创建软链接：
+# 这里的ntfs-3g和libntfs-3g的安装方式可能有问题。如果你知道如何解决找不到/usr/lib/libntfs-3g.so.91的方法，欢迎提交issue或PR。这里用软链接解决这个问题。
 # sudo ln -s /usr/lib/libntfs-3g.so.92 /usr/lib/libntfs-3g.so.91
 
 # bcd-sys（从源码安装或使用 AppImage）
@@ -85,7 +86,7 @@ sudo python3 main.py -b /opt/bcd-sys/Linux/bcd-sys.sh install.wim /dev/nvme0n1p3
 ```
 检查依赖 → 读取 WIM 信息 → 选择镜像索引
     ↓
-格式化目标分区（NTFS）
+格式化目标分区（NTFS）+ 创建ESP分区
     ↓
 wimlib-imagex apply 部署镜像
     ↓
