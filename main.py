@@ -23,6 +23,10 @@ def create_filesystem(disk_pos:str, disk_type ="ntfs"):
         return False
     return True
 
+def get_disk_info():
+    res = subprocess.run("lsblk", check=False, capture_output=True, text=True)
+    return res.stdout
+
 def mount_partition(target_dir:str, original_part:str):
     os.makedirs(target_dir, exist_ok=True)
     try:
@@ -130,15 +134,16 @@ def interactive_setup() -> tuple:
         except ValueError:
             print("请输入有效的数字。")
 
+    print(f"您的分区信息：\n{get_disk_info()}")
     while True:
         install = input("目标安装分区设备（例如 /dev/sda3）: ").strip()
-        if install:
+        if install and os.path.exists(install):
             break
-        print("设备路径不能为空，请重新输入。")
+        print("设备路径不能为空或遇到错误，请重新输入。")
 
     print()
     answer = input(f"即将把索引 {index} 应用到 {install}，此操作会格式化该分区，是否继续？[y/N]: ").strip().lower()
-    if answer not in ("y", "yes"):
+    if answer.lower() not in ("y", "yes"):
         print("已取消。")
         sys.exit(0)
 
