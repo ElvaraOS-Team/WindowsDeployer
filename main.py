@@ -107,23 +107,38 @@ class WindowsDeployer:
             num = partition_number(part)
             if num < 1:
                 return False
+            # 分区若已挂载（如上次运行残留），先卸载，否则无法改分区表
             subprocess.run(["umount", part], check=False)
             diskname = os.path.basename(disk)
             partname = os.path.basename(part)
             with open(f"/sys/block/{diskname}/{partname}/start") as f:
-                start_bytes = int(f.read().strip()) * 512
+                start_sector = int(f.read().strip())
             with open(f"/sys/block/{diskname}/{partname}/size") as f:
-                size_bytes = int(f.read().strip()) * 512
-            esp_bytes = ESP_SIZE_MIB * 1024 * 1024
-            if size_bytes < esp_bytes * 2:
+                size_sector = int(f.read().strip())
+            esp_sector = ESP_SIZE_MIB * 1024 * 1024 // 512
+            if size_sector < esp_sector * 2:
                 return False
-            new_end = start_bytes + size_bytes - esp_bytes
-            # 缩小原分区（保留起始扇区，收缩结束扇区）
-            subprocess.run(["parted", "---pretend-input-tty", "-s", disk, "unit", "B", "resizepart", str(num), f"{new_end}B"], check=True, input="Yes\n", text=True)
-            # 在释放出的空间创建 ESP 分区并设置 esp 标志
+            # 缩小原分区，边界按 1MiB（2048 扇区）对齐
+            align = 2048
+            new_size = (size_sector - esp_sector) // align * align
+            if new_size < align:
+                return False
+            # 保留原分区类型
+            res = subprocess.run(["sfdisk", "--part-type", disk, str(num)],
+                                 capture_output=True, text=True, check=True)
+            ptype = res.stdout.strip()
+            script = f"start={start_sector}, size={new_size}, type={ptype}\n"
+            subprocess.run(["sfdisk", "-f", "-N", str(num), disk],
+                           input=script, text=True, check=True)
+            # 在释放的空间创建 ESP 分区
             esp_num = num + 1
-            subprocess.run(["parted", "-s", disk, "mkpart", "ESP", "fat32", f"{new_end + 1}B", "100%"], check=True)
-            subprocess.run(["parted", "-s", disk, "set", str(esp_num), "esp", "on"], check=True)
+            esp_start = start_sector + new_size
+            esp_size = size_sector - new_size
+            script = f"start={esp_start}, size={esp_size}, type=U\n"
+            subprocess.run(["sfdisk", "-f", "-N", str(esp_num), disk],
+                           input=script, text=True, check=True)
+            # 通知内核重读分区表
+            subprocess.run(["partprobe", disk], check=False)
             self.esp_path = partition_device(disk, esp_num)
             # 格式化 ESP 为 FAT32
             subprocess.run(["mkfs.vfat", "-F32", self.esp_path], check=True)
