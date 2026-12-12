@@ -107,6 +107,7 @@ class WindowsDeployer:
             num = partition_number(part)
             if num < 1:
                 return False
+            subprocess.run(["umount", part], check=False)
             diskname = os.path.basename(disk)
             partname = os.path.basename(part)
             with open(f"/sys/block/{diskname}/{partname}/start") as f:
@@ -118,8 +119,7 @@ class WindowsDeployer:
                 return False
             new_end = start_bytes + size_bytes - esp_bytes
             # 缩小原分区（保留起始扇区，收缩结束扇区）
-            subprocess.run(["parted", "-s", disk, "unit", "B", "resizepart", str(num), f"{new_end}B"],
-                           check=True, input="Yes\n", text=True)
+            subprocess.run(["parted", "--pretend-input-tty", "-s", disk, "unit", "B", "resizepart", str(num), f"{new_end}B"], check=True, input="Yes\n", text=True)
             # 在释放出的空间创建 ESP 分区并设置 esp 标志
             esp_num = num + 1
             subprocess.run(["parted", "-s", disk, "mkpart", "ESP", "fat32", f"{new_end + 1}B", "100%"], check=True)
