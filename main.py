@@ -1,3 +1,8 @@
+import posixpath
+import json
+import tempfile
+from contextlib import contextmanager, ExitStack
+from pathlib import Path
 import argparse
 import re
 import shutil
@@ -9,24 +14,46 @@ import sys
 DEFAULT_BCDSYS = "bcd-sys"
 ESP_SIZE_MIB = 512
 
-def disk_of_partition(part:str) -> str:
-    # /dev/sda1 -> /dev/sda, /dev/nvme0n1p1 -> /dev/nvme0n1
-    name = re.sub(r"\d+$", "", part)
-    if name.endswith("p") and re.search(r"\d", name[:-1]):
-        name = name[:-1]
-    return name
+ESP_TYPE = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
 
-def partition_number(part:str) -> int:
-    m = re.search(r"(\d+)$", part)
-    return int(m.group(1)) if m else 0
+
+def output(*args):
+    return subprocess.check_output(args, text=True).strip()
+
+
+def partition_info(path):
+    path = os.path.realpath(path)
+    if not path.startswith("/dev/"):
+        raise ValueError("目标必须是 /dev 下的分区")
+    data = json.loads(output("lsblk", "-Jpo", "NAME,TYPE,PKNAME,MOUNTPOINTS,FSTYPE", path))
+    device, = data["blockdevices"]
+    if device["type"] != "part" or device.get("children") or any(device["mountpoints"]):
+        raise ValueError(f"{path} 必须是未挂载且未被占用的分区")
+    return device
+
+
+@contextmanager
+def mounted(part):
+    # 卸载失败时保留目录，避免递归删除仍挂载的文件系统。
+    directory = tempfile.mkdtemp(prefix="windeploy-")
+    try:
+        if not mount_partition(directory, part):
+            raise RuntimeError(f"挂载失败: {part}")
+        try:
+            yield directory
+        finally:
+            subprocess.run(["umount", directory], check=True)
+    finally:
+        if not os.path.ismount(directory):
+            os.rmdir(directory)
+
 
 def partition_device(disk:str, num:int) -> str:
     sep = "p" if re.search(r"\d$", disk) else ""
     return f"{disk}{sep}{num}"
 
 
-def create_filesystem(disk_pos:str, disk_type ="ntfs"):
-    subprocess.run(["umount", disk_pos], check=False)
+def create_filesystem(disk_pos:str, disk_type ="ntfs") -> bool:
     args = []
     if disk_type == "ext4" or disk_type == "xfs":
         args.append("-L")
@@ -37,7 +64,7 @@ def create_filesystem(disk_pos:str, disk_type ="ntfs"):
     args.append(disk_pos)
     try:
         subprocess.run([f"mkfs.{disk_type}"] + args, check=True)
-    except Exception:
+    except subprocess.CalledProcessError:
         return False
     return True
 
@@ -45,42 +72,67 @@ def get_disk_info():
     res = subprocess.run("lsblk", check=False, capture_output=True, text=True)
     return res.stdout
 
-def mount_partition(target_dir:str, original_part:str):
+def mount_partition(target_dir:str, original_part:str) -> bool:
     os.makedirs(target_dir, exist_ok=True)
     try:
         subprocess.run(["mount", original_part, target_dir], check=True)
         return True
-    except Exception:
+    except subprocess.CalledProcessError:
         return False
 
 class WindowsDeployer:
-    def __init__(self, bcdsys_path, wim_path, install_path):
+    def __init__(self, bcdsys_path, wim_path, install_path, firmware="uefi", esp=None):
         self.bcdsys_path = bcdsys_path
         self.wim_path = wim_path
-        self.install_path = install_path
+        self.install_path = os.path.realpath(install_path)
+        self.firmware = firmware
         self.wim_selected_index = 1
-        self.esp_path = None
+        self.esp_path = os.path.realpath(esp) if esp else None
 
     def check_env(self) -> list:
-        tool_list = [
-            "wimlib-imagex", "hivexsh", "hivexregedit", "setfattr", "fatattr", "efibootmgr", "parted", "mkfs.vfat"
-        ]
-        missing_list = []
+        tools = ["wimlib-imagex", "hivexsh", "hivexregedit", "setfattr", "peres",
+                 "lsblk", "sfdisk", "mount", "umount", "mkfs.ntfs", self.bcdsys_path]
+        if self.firmware == "bios":
+            tools.append("ms-sys")
+        else:
+            tools.extend(["fatattr", "efibootmgr"])
+            if not self.esp_path:
+                tools.extend(["mkfs.vfat", "partprobe", "udevadm"])
+        return [tool for tool in tools if not shutil.which(tool)]
 
-        for tool in tool_list:
-            if not shutil.which(tool):
-                missing_list.append(tool)
-        bcd_sys_found = False
-        if hasattr(self, 'bcdsys_path') and self.bcdsys_path:
-            if os.path.isfile(self.bcdsys_path) and os.access(self.bcdsys_path, os.X_OK):
-                bcd_sys_found = True
-        if not bcd_sys_found and not shutil.which("bcd-sys"):
-            missing_list.append("bcd-sys")
-        return missing_list
+    def preflight(self):
+        device = partition_info(self.install_path)
+        self.disk = posixpath.join("/dev", device["pkname"])
+        table = json.loads(output("sfdisk", "--json", self.disk))["partitiontable"]
+        parts = table["partitions"]
+        self.part, = [p for p in parts if p["node"] == self.install_path]
+        self.number = int(re.search(r"(\d+)$", self.install_path)[1])
+        if table["sectorsize"] != 512:
+            raise ValueError("目前仅支持 512 字节逻辑扇区")
+        if self.firmware == "bios":
+            if self.esp_path or table["label"] != "dos" or self.number not in range(1, 5):
+                raise ValueError("BIOS 需要 MBR 主分区且不能指定 ESP")
+            if int(self.part["type"], 16) != 7 or not int(table.get("id", "0"), 16):
+                raise ValueError("BIOS 需要类型 07 的主分区及非零 MBR 磁盘签名")
+            if any(p.get("bootable") and p != self.part for p in parts):
+                raise ValueError("同盘已有其他活动分区，请先确认引导布局")
+            return
+        if table["label"] != "gpt" or self.part["type"].lower() == ESP_TYPE:
+            raise ValueError("UEFI 安装目标必须是 GPT 上的非 ESP 分区")
+        if self.esp_path:
+            esp = partition_info(self.esp_path)
+            if esp["fstype"] != "vfat" or not any(
+                p["node"] == self.esp_path and p["type"].lower() == ESP_TYPE for p in parts
+            ):
+                raise ValueError("请选择同一磁盘上的 FAT ESP 分区")
+        elif any(p["type"].lower() == ESP_TYPE for p in parts):
+            raise ValueError("磁盘已有 ESP，请使用 --esp 指定")
+        elif any(p["node"] == partition_device(self.disk, self.number + 1) for p in parts):
+            raise ValueError("下一分区号已占用，无法自动创建 ESP，请手动准备并指定 --esp")
 
     def get_wim_info(self) -> str | None:
         res = subprocess.run(["wimlib-imagex", "info", self.wim_path], capture_output=True, text=True)
-        if res.stdout:
+        if res.returncode == 0 and res.stdout:
             return res.stdout
         else:
             return None
@@ -93,66 +145,64 @@ class WindowsDeployer:
 
     def apply_image(self) -> bool:
         try:
-            create_filesystem(self.install_path, "ntfs")
+            if not create_filesystem(self.install_path, "ntfs"):
+                return False
             subprocess.run(["wimlib-imagex", "apply", self.wim_path, str(self.wim_selected_index), self.install_path], check=True)
             return True
-        except Exception:
+        except subprocess.CalledProcessError:
             return False
 
-    def create_esp(self) -> bool:
-        """从目标分区末尾分出 ESP_SIZE_MIB 空间创建 ESP 并记录位置"""
-        try:
-            part = self.install_path
-            disk = disk_of_partition(part)
-            num = partition_number(part)
-            if num < 1:
-                return False
-            # 分区若已挂载（如上次运行残留），先卸载，否则无法改分区表
-            subprocess.run(["umount", part], check=False)
-            diskname = os.path.basename(disk)
-            partname = os.path.basename(part)
-            with open(f"/sys/block/{diskname}/{partname}/start") as f:
-                start_sector = int(f.read().strip())
-            with open(f"/sys/block/{diskname}/{partname}/size") as f:
-                size_sector = int(f.read().strip())
-            esp_sector = ESP_SIZE_MIB * 1024 * 1024 // 512
-            if size_sector < esp_sector * 2:
-                return False
-            # 缩小原分区，边界按 1MiB（2048 扇区）对齐
-            align = 2048
-            new_size = (size_sector - esp_sector) // align * align
-            if new_size < align:
-                return False
-            # 保留原分区类型
-            res = subprocess.run(["sfdisk", "--part-type", disk, str(num)],
-                                 capture_output=True, text=True, check=True)
-            ptype = res.stdout.strip()
-            script = f"start={start_sector}, size={new_size}, type={ptype}\n"
-            subprocess.run(["sfdisk", "-f", "-N", str(num), disk],
-                           input=script, text=True, check=True)
-            # 在释放的空间创建 ESP 分区
-            esp_num = num + 1
-            esp_start = start_sector + new_size
-            esp_size = size_sector - new_size
-            script = f"start={esp_start}, size={esp_size}, type=U\n"
-            subprocess.run(["sfdisk", "-f", "-N", str(esp_num), disk],
-                           input=script, text=True, check=True)
-            # 通知内核重读分区表
-            subprocess.run(["partprobe", disk], check=False)
-            self.esp_path = partition_device(disk, esp_num)
-            # 格式化 ESP 为 FAT32
-            subprocess.run(["mkfs.vfat", "-F32", self.esp_path], check=True)
-            return True
-        except Exception:
-            return False
+    def create_esp(self):
+        start, size = self.part["start"], self.part["size"]
+        reserve = ESP_SIZE_MIB * 2048
+        if size < reserve * 2:
+            raise ValueError("目标分区过小")
+        boundary = (start + size - reserve) // 2048 * 2048
+        for number, spec in [
+            (self.number, f"size={boundary - start}"),
+            (self.number + 1, f"start={boundary}, size={start + size - boundary}, type={ESP_TYPE}"),
+        ]:
+            subprocess.run(["sfdisk", "-N", str(number), self.disk],
+                           input=spec + "\n", text=True, check=True)
+        subprocess.run(["partprobe", self.disk], check=True)
+        subprocess.run(["udevadm", "settle"], check=True)
+        self.esp_path = partition_device(self.disk, self.number + 1)
+        partition_info(self.esp_path)
+        if output("lsblk", "-ndo", "PARTTYPE", self.esp_path).lower() != ESP_TYPE:
+            raise RuntimeError("新 ESP 类型校验失败")
+        subprocess.run(["mkfs.vfat", "-F32", self.esp_path], check=True)
 
-    def create_bcd(self) -> bool:
-        try:
-            mount_partition("/mnt/windows", self.install_path)
-            subprocess.run([self.bcdsys_path, "/mnt/windows"],check=True)
-            return True
-        except Exception:
-            return False
+    def create_bcd(self):
+        bios = self.firmware == "bios"
+        if bios:
+            subprocess.run(["ms-sys", "-n", self.install_path], check=True)
+            if not self.part.get("bootable"):
+                subprocess.run(["sfdisk", "--activate", self.disk, str(self.number)], check=True)
+        with ExitStack() as stack:
+            windows = stack.enter_context(mounted(self.install_path))
+            system = windows if bios else stack.enter_context(mounted(self.esp_path))
+            subprocess.run([self.bcdsys_path, "-f", self.firmware, "-s", system, windows],
+                           check=True)
+            files = ("bootmgr", "Boot/BCD") if bios else (
+                "EFI/Microsoft/Boot/bootmgfw.efi", "EFI/Microsoft/Boot/BCD")
+            for name in files:
+                if not (Path(system) / name).is_file():
+                    raise RuntimeError(f"未找到启动文件 {name}")
+        if bios:
+            subprocess.run(["ms-sys", "-7", self.disk], check=True)
+        elif os.path.isdir("/sys/firmware/efi/efivars"):
+            loader = r"\EFI\Microsoft\Boot\bootmgfw.efi"
+            uuid = output("lsblk", "-ndo", "PARTUUID", self.esp_path).lower()
+            if not uuid:
+                raise RuntimeError("无法读取 ESP 的 PARTUUID")
+            entries = output("efibootmgr", "-v").lower().splitlines()
+            if not any(uuid in line and loader.lower() in line for line in entries):
+                number = re.search(r"(\d+)$", self.esp_path)[1]
+                subprocess.run(["efibootmgr", "-c", "-d", self.disk, "-p", number,
+                                "-L", "Windows Boot Manager", "-l", loader], check=True)
+        else:
+            print("未检测到 EFI 变量目录，请手动添加 Windows Boot Manager 启动项")
+
 
 def parse_wim_indexes(info:str) -> list:
     # 从 wimlib-imagex info 输出中解析可用的镜像索引
@@ -207,6 +257,14 @@ def interactive_setup() -> tuple:
             break
         print("设备路径不能为空或遇到错误，请重新输入。")
 
+    firmware = input("启动方式 [uefi/bios]，默认 uefi: ").strip().lower() or "uefi"
+    if firmware == "bios":
+        answer = input(f"将格式化 {install}、设为活动分区并覆盖所在磁盘的 MBR 引导代码，继续？[y/N] ")
+        if answer.strip().lower() not in ("y", "yes"):
+            sys.exit(0)
+        return bcdsys, wim, install, index, None, firmware, info
+    if firmware != "uefi":
+        raise ValueError("启动方式必须是 uefi 或 bios")
     # ESP 处理方式
     print()
     print("ESP 处理方式:")
@@ -232,12 +290,11 @@ def interactive_setup() -> tuple:
         print("操作已被取消。")
         sys.exit(0)
 
-    return bcdsys, wim, install, index, esp_path
+    return bcdsys, wim, install, index, esp_path or None, firmware, info
 
 def main():
     if len(sys.argv) == 1:
-        bcdsys, wim, install, index, esp = interactive_setup()
-        esp = None if esp == "" else esp
+        bcdsys, wim, install, index, esp, firmware, info = interactive_setup()
     else:
         parser = argparse.ArgumentParser(
             description="使用 wimlib 应用 WIM 镜像，并通过 bcd-sys 创建 BCD 启动条目"
@@ -246,6 +303,8 @@ def main():
                             help="bcd-sys 脚本路径，默认使用 PATH 中的 bcd-sys")
         parser.add_argument("-i", "--index", type=int, default=1,
                             help="要应用的 WIM 镜像索引，默认 1")
+        parser.add_argument("--firmware", choices=["uefi", "bios"], default="uefi",
+                            help="默认 uefi，bios 会覆盖目标磁盘 MBR 引导代码")
         parser.add_argument("--esp", default=None,
                             help=f"使用现有 ESP 设备而不创建（例如 /dev/sda2）；"
                                  f"默认自动从目标分区分出 {ESP_SIZE_MIB}MiB 创建 ESP")
@@ -254,48 +313,37 @@ def main():
         args = parser.parse_args()
         bcdsys, wim, install, index, esp = args.bcdsys, args.wim, args.install, args.index, args.esp
 
-    deployer = WindowsDeployer(bcdsys, wim, install)
+        firmware, info = args.firmware, None
+        if firmware == "bios" and esp is not None:
+            parser.error("BIOS 模式不能指定 --esp")
 
-    # 1. 检查依赖
+    if not hasattr(os, "geteuid") or os.geteuid() != 0:
+        raise RuntimeError("请在 Linux 下使用 root 权限运行")
+    deployer = WindowsDeployer(bcdsys, wim, install, firmware, esp)
     missing = deployer.check_env()
     if missing:
-        print("缺少以下命令行的依赖，请先安装: " + ", ".join(missing))
-        sys.exit(1)
-
-    # 2. 读取并显示 WIM 信息
-    info = deployer.get_wim_info()
-    if not info:
-        print(f"无法读取 WIM 镜像信息: {wim}")
-        sys.exit(1)
-    print(info)
-
-    # 3. 选择镜像索引
-    if not deployer.change_index(index):
-        print(f"无效的镜像索引: {index}")
-        sys.exit(1)
-
-    if esp is None:
-        print(f"正在从 {install} 末尾分出 {ESP_SIZE_MIB}MiB 创建 ESP ...")
-        if not deployer.create_esp():
-            print("创建 ESP 失败。")
-            sys.exit(1)
-        print(f"ESP 已创建: {deployer.esp_path}")
-    else:
-        deployer.esp_path = esp
-        print(f"使用现有 ESP: {esp}")
-
-    # 4. 应用镜像到目标分区
-    print(f"正在将索引 {index} 应用到 {install} ...")
+        raise RuntimeError("缺少依赖: " + ", ".join(missing))
+    if info is None:
+        info = deployer.get_wim_info()
+        if not info:
+            raise ValueError("无法读取 WIM")
+        print(info)
+    if index not in parse_wim_indexes(info) or not deployer.change_index(index):
+        raise ValueError(f"无效的镜像索引: {index}")
+    deployer.preflight()
+    if firmware == "uefi" and not esp:
+        deployer.create_esp()
+    if firmware == "bios":
+        print(f"将覆盖 {deployer.disk} 的 MBR 引导代码")
+    print(f"正在格式化 {install} 并应用镜像索引 {index} ...", flush=True)
     if not deployer.apply_image():
-        print("应用镜像失败。")
-        sys.exit(1)
-    print("镜像应用完成。")
+        raise RuntimeError("格式化或应用镜像失败")
+    deployer.create_bcd()
+    print(f"{firmware.upper()} 部署完成，启动分区为 {deployer.esp_path or install}")
 
-    # 5. 挂载并创建 BCD 启动条目
-    if not deployer.create_bcd():
-        print("创建 BCD 启动条目失败。")
-        sys.exit(1)
-    print(f"全部完成：已创建 BCD 启动条目。ESP 位置: {deployer.esp_path}")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        sys.exit(f"部署失败: {exc}")
